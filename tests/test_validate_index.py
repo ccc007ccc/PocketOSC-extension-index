@@ -1,39 +1,116 @@
 import hashlib
 import json
+import io
+import struct
 import sys
 import tempfile
 import unittest
 import warnings
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import validate_index as validator
+from apk_checks import validate_android_manifest, validate_arm64
 
 
 class IndexValidatorTest(unittest.TestCase):
-    def test_empty_template_index_is_valid(self):
-        root = Path(__file__).resolve().parents[1]
-        self.assertEqual([], validator.load_index(root))
+    def catalog(self, root, records):
+        (root / "channels").mkdir(exist_ok=True)
+        (root / "index.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "channels": {name: f"channels/{name}.json" for name in validator.CHANNELS},
+        }), encoding="utf-8")
+        for channel in validator.CHANNELS:
+            (root / "channels" / f"{channel}.json").write_text(json.dumps({
+                "schemaVersion": 1, "channel": channel, "entries": records.get(channel, []),
+            }), encoding="utf-8")
+
+    def test_repository_catalog_is_valid_at_any_size(self):
+        validator.load_index(Path(__file__).resolve().parents[1])
+
+    def test_first_publication_does_not_break_the_empty_fixture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.catalog(root, {})
+            self.assertEqual([], validator.load_index(root))
+            self.catalog(root, {"experimental": [self.index_entry()]})
+            self.assertEqual("org.example.speech", validator.load_index(root)[0].manifest["id"])
 
     def test_rejects_duplicate_extension_id_across_channels(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "channels").mkdir()
-            (root / "index.json").write_text(json.dumps({
-                "schemaVersion": 1,
-                "channels": {name: f"channels/{name}.json" for name in validator.CHANNELS},
-            }), encoding="utf-8")
             entry = self.index_entry()
-            for channel in validator.CHANNELS:
-                channel_entries = [dict(entry, channel=channel)] if channel != "archived" else []
-                (root / "channels" / f"{channel}.json").write_text(json.dumps({
-                    "schemaVersion": 1, "channel": channel, "entries": channel_entries,
-                }), encoding="utf-8")
+            self.catalog(root, {"experimental": [entry], "stable": [dict(entry, channel="stable")]})
             with self.assertRaisesRegex(validator.IndexValidationError, "duplicate extension id"):
                 validator.load_index(root)
+
+    def test_rejects_ambiguous_versions_and_incomplete_distribution_records(self):
+        entry = self.index_entry()
+        for field in ("serviceClass", "packageName", "license", "author", "sourceUrl", "minAppVersion"):
+            manifest = entry["manifest"].copy()
+            del manifest[field]
+            with self.subTest(field=field), self.assertRaises(validator.IndexValidationError):
+                validator.validate_entry(dict(entry, manifest=manifest), "experimental", "entry")
+        for invalid in (dict(downloadUrl="https://me@example.org/file"), dict(sizeBytes=True),
+                        dict(verifiedAt="2026-02-29"), dict(verifiedDevices=["unknown"]),
+                        dict(verifiedDevices=["quest", "quest"]), dict(signerSha256="unknown")):
+            with self.subTest(invalid=invalid), self.assertRaises(validator.IndexValidationError):
+                validator.validate_entry(dict(entry, **invalid), "experimental", "entry")
+        for invalid in (dict(id="builtin.fallback"), dict(version="1.0.0-01"), dict(apiVersion=True),
+                        dict(version="1.2.3-alpha.01"), dict(sourceUrl="https://"), dict(languages=["en", "en"])):
+            with self.subTest(invalid=invalid), self.assertRaises(validator.IndexValidationError):
+                validator.validate_manifest(dict(entry["manifest"], **invalid), "manifest")
+
+    def test_retries_only_delivery_failures_and_preserves_archived_records(self):
+        raw = self.index_entry()
+        active = validator.validate_entry(raw, "experimental", "entry")
+        archived = validator.validate_entry(dict(raw, channel="archived"), "archived", "entry")
+        with patch.object(validator.time, "sleep"), patch.object(validator, "verify_download") as download:
+            download.side_effect = [TimeoutError(), None]
+            self.assertEqual([], validator.check_downloads([active, archived], 3))
+            self.assertEqual(2, download.call_count)
+            download.side_effect = TimeoutError()
+            self.assertEqual(["org.example.speech"], validator.check_downloads([active], 3))
+            self.assertEqual(5, download.call_count)
+
+    def test_binary_manifest_fields_must_belong_to_the_extension_service(self):
+        manifest = self.index_entry()["manifest"]
+        dump = """
+        E: manifest (line=1)
+          A: package="org.example.speech" (Raw: "org.example.speech")
+          A: android:versionCode(0x0101021b)=12
+          A: android:versionName(0x0101021c)="1.2.3"
+          E: application (line=2)
+            E: service (line=3)
+              A: android:name=".ExtensionService"
+              A: android:exported=true
+              E: intent-filter
+                E: action
+                  A: android:name="io.pocketosc.extension.BIND"
+        """
+        validate_android_manifest(dump, manifest)
+        for invalid in (dump.replace("exported=true", "exported=false"), dump.replace("1.2.3", "1.2.4"),
+                        dump.replace("BIND", "OTHER"), dump.replace("E: service", "E: receiver"),
+                        dump.replace("E: service", "A: android:debuggable=true\n            E: service")):
+            with self.assertRaises(validator.IndexValidationError):
+                validate_android_manifest(invalid, manifest)
+
+    def test_arm64_load_alignment(self):
+        elf = bytearray(120)
+        elf[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<HH", elf, 16, 3, 183)
+        struct.pack_into("<Q", elf, 32, 64)
+        struct.pack_into("<HH", elf, 54, 56, 1)
+        struct.pack_into("<I", elf, 64, 1)
+        struct.pack_into("<Q", elf, 112, 16384)
+        validate_arm64(io.BytesIO(elf), 120)
+        struct.pack_into("<Q", elf, 112, 4096)
+        with self.assertRaises(validator.IndexValidationError):
+            validate_arm64(io.BytesIO(elf), 120)
 
     def test_rejects_non_https_url_and_unsupported_api(self):
         entry = self.index_entry()
@@ -49,7 +126,7 @@ class IndexValidatorTest(unittest.TestCase):
             archive_path = Path(directory) / "sample.pocketoscx"
             self.write_package(archive_path)
             entry = validator.validate_entry(self.index_entry(), "experimental", "entry")
-            validator.validate_package_archive(archive_path, entry)
+            validator.validate_package_archive(archive_path, entry, verify_apk=False)
 
     def test_package_archive_rejects_manifest_mismatch_and_bad_checksum(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -57,11 +134,11 @@ class IndexValidatorTest(unittest.TestCase):
             self.write_package(archive_path, name="Different")
             entry = validator.validate_entry(self.index_entry(), "experimental", "entry")
             with self.assertRaisesRegex(validator.IndexValidationError, "does not match"):
-                validator.validate_package_archive(archive_path, entry)
+                validator.validate_package_archive(archive_path, entry, verify_apk=False)
 
             self.write_package(archive_path, corrupt_checksum=True)
             with self.assertRaisesRegex(validator.IndexValidationError, "checksum mismatch"):
-                validator.validate_package_archive(archive_path, entry)
+                validator.validate_package_archive(archive_path, entry, verify_apk=False)
 
     def test_rejects_unsafe_zip_names(self):
         for name in ("../manifest.json", "/manifest.json", "dir/../manifest.json", "dir\\manifest.json"):
@@ -75,6 +152,9 @@ class IndexValidatorTest(unittest.TestCase):
             "downloadUrl": "https://example.org/sample.pocketoscx",
             "sha256": "a" * 64,
             "sizeBytes": 123,
+            "signerSha256": "b" * 64,
+            "verifiedAt": "2026-12-01",
+            "verifiedDevices": ["android"],
             "manifest": {
                 "id": "org.example.speech",
                 "name": "Speech extension",
@@ -86,6 +166,9 @@ class IndexValidatorTest(unittest.TestCase):
                 "runtime": ["offline"],
                 "languages": ["en-US"],
                 "license": "MIT",
+                "author": "Example",
+                "minAppVersion": "0.6.7",
+                "sourceUrl": "https://example.org/source",
             },
         }
 
@@ -108,8 +191,6 @@ class IndexValidatorTest(unittest.TestCase):
 
     @staticmethod
     def make_apk():
-        import io
-
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as apk:
             apk.writestr("AndroidManifest.xml", b"binary manifest placeholder")

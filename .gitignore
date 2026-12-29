@@ -1,2 +1,8 @@
 __pycache__/
 *.py[cod]
+health-report.json
+*.apk
+*.pocketoscx
+*.jks
+*.keystore
+*.p12

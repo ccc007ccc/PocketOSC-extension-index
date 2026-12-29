@@ -2,14 +2,99 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://pocketosc.app/schema/extension-index-entry.schema.json",
   "type": "object",
-  "required": ["channel", "downloadUrl", "sha256", "sizeBytes", "manifest"],
+  "required": [
+    "channel",
+    "downloadUrl",
+    "sha256",
+    "sizeBytes",
+    "manifest",
+    "signerSha256",
+    "verifiedAt",
+    "verifiedDevices"
+  ],
   "properties": {
-    "channel": { "enum": ["stable", "experimental", "archived"] },
-    "downloadUrl": { "type": "string", "pattern": "^https://" },
-    "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
-    "sizeBytes": { "type": "integer", "minimum": 1 },
-    "verifiedAt": { "type": "string" },
-    "manifest": { "$ref": "extension-manifest.schema.json" }
+    "channel": {
+      "enum": [
+        "stable",
+        "experimental",
+        "archived"
+      ]
+    },
+    "downloadUrl": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[A-Za-z0-9.-]+(:[1-9][0-9]{0,4})?(/[^\\s?#]*)?$",
+      "maxLength": 2048
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "sizeBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 134217728
+    },
+    "verifiedAt": {
+      "type": "string",
+      "format": "date",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "manifest": {
+      "$ref": "extension-manifest.schema.json",
+      "required": [
+        "author",
+        "license",
+        "minAppVersion",
+        "sourceUrl"
+      ],
+      "properties": {
+        "author": {
+          "pattern": "\\S"
+        },
+        "license": {
+          "pattern": "\\S"
+        }
+      }
+    },
+    "signerSha256": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$"
+    },
+    "verifiedDevices": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "android",
+          "quest",
+          "pico"
+        ]
+      }
+    }
   },
-  "additionalProperties": false
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "channel": {
+            "const": "stable"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "manifest": {
+            "properties": {
+              "version": {
+                "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(\\+.*)?$"
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
 }
