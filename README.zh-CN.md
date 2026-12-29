@@ -1,6 +1,12 @@
-# PocketOSC 扩展索引仓库模板
+# PocketOSC 扩展索引
 
-此目录可以作为独立的 `PocketOSC-extension-index` Git 仓库使用。索引只保存扩展清单和可校验下载信息，不收录扩展 APK、模型或源码。
+这是 PocketOSC 官方维护的独立扩展目录。应用可添加以下索引根地址。
+
+```text
+https://raw.githubusercontent.com/ccc007ccc/PocketOSC-extension-index/main/index.json
+```
+
+当前 stable、experimental 和 archived 频道均为空，表示目前还没有经审查收录的扩展。扩展 APK、模型权重和源代码由各自项目托管，本仓库只保存清单与可校验的下载信息。
 
 ## 目录结构
 
@@ -31,7 +37,9 @@ python3 scripts/validate_index.py --verify-downloads
 
 验证器检查 APK ZIP 结构和 ABI，不解析二进制 AndroidManifest.xml，也不代替 Android 系统的签名、包名、服务声明及安装检查。提交者仍需用 PocketOSC 导入流程复验扩展包。
 
-模板已经包含两个 GitHub Actions 工作流。`validate.yml` 在 Push、Pull Request 和手动触发时运行单测与结构校验。`health-check.yml` 每周一运行下载、长度、SHA-256、ZIP 结构和 APK 容器校验，也可以手动触发。健康检查失败只让工作流失败，不会自动删除、改写或下架索引条目。仓库维护者应根据工作流失败记录人工复核。
+`validate.yml` 在 Push、Pull Request 和手动触发时运行单测与结构校验。`health-check.yml` 每周一运行下载、长度、SHA-256、ZIP 结构和 APK 容器校验，也可以手动触发。健康检查失败只让工作流失败，不会自动删除、改写或下架索引条目。仓库维护者应根据工作流失败记录人工复核。
+
+提交新条目前请先阅读 [`docs/submission.zh-CN.md`](docs/submission.zh-CN.md)，并通过 Pull Request 提交。只有维护者审查通过后才会进入正式索引。
 
 ## 频道约定
 
