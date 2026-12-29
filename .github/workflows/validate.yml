@@ -1,0 +1,39 @@
+name: Validate extension index
+
+on:
+  push:
+    paths:
+      - 'index.json'
+      - 'channels/**'
+      - 'schema/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/validate.yml'
+  pull_request:
+    paths:
+      - 'index.json'
+      - 'channels/**'
+      - 'schema/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/validate.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out the index
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      - name: Run validator tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Validate index structure
+        run: python3 scripts/validate_index.py

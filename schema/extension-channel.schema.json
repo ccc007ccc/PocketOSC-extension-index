@@ -1,0 +1,12 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pocketosc.app/schema/extension-channel.schema.json",
+  "type": "object",
+  "required": ["schemaVersion", "channel", "entries"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "channel": { "enum": ["stable", "experimental", "archived"] },
+    "entries": { "type": "array", "items": { "$ref": "extension-index-entry.schema.json" } }
+  },
+  "additionalProperties": false
+}
