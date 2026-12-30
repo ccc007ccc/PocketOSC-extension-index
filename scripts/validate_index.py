@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import ipaddress
 import json
 import re
@@ -17,6 +18,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -247,6 +249,11 @@ def _safe_zip_name(name: str) -> bool:
             and all(part.strip() and part not in (".", "..") for part in name.removesuffix("/").split("/")))
 
 
+def _check_zip_method(info: zipfile.ZipInfo) -> None:
+    _require(info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) and (info.flag_bits & 1) == 0,
+             "Android requires unencrypted stored or deflated ZIP entries")
+
+
 def _validate_apk_container(apk_file: Any) -> None:
     with zipfile.ZipFile(apk_file) as apk:
         infos = apk.infolist()
@@ -257,6 +264,7 @@ def _validate_apk_container(apk_file: Any) -> None:
         has_arm64_native = False
         uncompressed_size = 0
         for info in infos:
+            _check_zip_method(info)
             _require(_safe_zip_name(info.filename), f"unsafe APK path: {info.filename}")
             _require(info.filename not in seen, f"duplicate APK path: {info.filename}")
             seen.add(info.filename)
@@ -286,6 +294,7 @@ def validate_package_archive(path: Path, expected: Entry, *, verify_apk: bool = 
             by_name: dict[str, zipfile.ZipInfo] = {}
             total_size = 0
             for info in infos:
+                _check_zip_method(info)
                 _require(_safe_zip_name(info.filename), f"unsafe package path: {info.filename}")
                 _require(info.filename not in by_name, f"duplicate package path: {info.filename}")
                 mode = (info.external_attr >> 16) & 0o170000
@@ -330,6 +339,7 @@ def validate_package_archive(path: Path, expected: Entry, *, verify_apk: bool = 
                                 saved.extend(chunk)
                             if name == "extension.apk":
                                 apk_temp.write(chunk)
+                    _require(count == info.file_size, f"incomplete package entry: {name}")
                     digests[name] = digest.hexdigest()
                     if name == "manifest.json":
                         manifest_bytes = bytes(saved or b"")
@@ -354,7 +364,7 @@ def validate_package_archive(path: Path, expected: Entry, *, verify_apk: bool = 
                     verify_signed_apk(Path(apk_temp.name), packaged_manifest, expected.signer_sha256)
             finally:
                 apk_temp.close()
-    except (OSError, zipfile.BadZipFile, RuntimeError, UnicodeError, json.JSONDecodeError) as error:
+    except (OSError, EOFError, zipfile.BadZipFile, zlib.error, RuntimeError, UnicodeError, json.JSONDecodeError) as error:
         raise IndexValidationError(f"invalid extension package {path.name}: {error}") from error
 
 
@@ -376,15 +386,19 @@ class PublicRedirects(urllib.request.HTTPRedirectHandler):
 def verify_download(entry: Entry) -> None:
     _public_download(entry.download_url)
     opener = urllib.request.build_opener(PublicRedirects())
-    request = urllib.request.Request(entry.download_url, headers={"User-Agent": "PocketOSC-extension-index-check"})
+    request = urllib.request.Request(entry.download_url, headers={
+        "User-Agent": "PocketOSC-extension-index-check", "Accept-Encoding": "identity",
+    })
     digest = hashlib.sha256()
     size = 0
     with tempfile.NamedTemporaryFile(prefix="pocketosc-extension-", suffix=".pocketoscx") as temporary:
         with opener.open(request, timeout=30) as response:
             _require(response.status == 200, "download did not return a complete response")
+            _require(response.headers.get("Content-Encoding", "identity").lower() == "identity",
+                     "unexpected download encoding")
             content_length = response.headers.get("Content-Length")
             if content_length is not None:
-                _require(content_length.isdigit() and int(content_length) == entry.size_bytes,
+                _require(content_length.lstrip("0") == str(entry.size_bytes),
                          f"download Content-Length does not match index: {entry.manifest['id']}")
             while chunk := response.read(64 * 1024):
                 size += len(chunk)
@@ -392,6 +406,9 @@ def verify_download(entry: Entry) -> None:
                          f"download is larger than declared: {entry.manifest['id']}")
                 digest.update(chunk)
                 temporary.write(chunk)
+            if content_length is not None and size < entry.size_bytes:
+                # read(n) may return EOF without raising IncompleteRead on a dropped connection.
+                raise ConnectionError("incomplete download")
         _require(size == entry.size_bytes, f"download size does not match index: {entry.manifest['id']}")
         _require(digest.hexdigest() == entry.sha256, f"download SHA-256 does not match index: {entry.manifest['id']}")
         temporary.flush()
@@ -411,7 +428,7 @@ def check_downloads(entries: list[Entry], attempts: int) -> list[str]:
                 print(f"{entry.manifest['id']}: {error}", file=sys.stderr)
                 failed.append(entry.manifest["id"])
                 break
-            except (OSError, urllib.error.URLError) as error:
+            except (OSError, http.client.HTTPException) as error:
                 print(f"{entry.manifest['id']}: {type(error).__name__} ({attempt}/{attempts})", file=sys.stderr)
                 if attempt == attempts:
                     failed.append(entry.manifest["id"])

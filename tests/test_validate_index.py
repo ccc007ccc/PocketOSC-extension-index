@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import json
 import io
 import struct
@@ -76,6 +77,63 @@ class IndexValidatorTest(unittest.TestCase):
             download.side_effect = TimeoutError()
             self.assertEqual(["org.example.speech"], validator.check_downloads([active], 3))
             self.assertEqual(5, download.call_count)
+
+    @patch.object(validator, "_public_download")
+    @patch.object(validator.urllib.request, "build_opener")
+    @patch.object(validator.time, "sleep")
+    def test_partial_responses_retry_and_do_not_interrupt_other_checks(self, sleep, opener, public):
+        entry = validator.validate_entry(self.index_entry(), "experimental", "entry")
+        partial = io.BytesIO(b"prefix")
+        partial.status = 200
+        partial.headers = {"Content-Length": str(entry.size_bytes)}
+        opened = opener.return_value.open
+        data = b"next extension"
+        complete = io.BytesIO(data)
+        complete.status = 200
+        complete.headers = {"Content-Length": str(len(data))}
+        raw = self.index_entry()
+        raw["manifest"]["id"] = "org.example.next"
+        raw.update(sizeBytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        next_entry = validator.validate_entry(raw, "experimental", "entry")
+        opened.side_effect = [partial, http.client.IncompleteRead(b"partial"), http.client.BadStatusLine("invalid"),
+                              complete]
+        with patch.object(validator, "validate_package_archive") as validate:
+            self.assertEqual([entry.manifest["id"]], validator.check_downloads([entry, next_entry], 3))
+            validate.assert_called_once()
+            self.assertEqual(next_entry, validate.call_args.args[1])
+        self.assertEqual(4, opened.call_count)
+        self.assertEqual(2, sleep.call_count)
+        self.assertTrue(partial.closed and complete.closed)
+        self.assertEqual("identity", opened.call_args.args[0].get_header("Accept-encoding"))
+
+    @patch.object(validator, "_public_download")
+    @patch.object(validator.urllib.request, "build_opener")
+    def test_invalid_headers_and_digests_do_not_retry(self, opener, public):
+        entry = validator.validate_entry(self.index_entry(), "experimental", "entry")
+        for headers in ({"Content-Length": "999"}, {"Content-Encoding": "gzip"}, {}):
+            response = io.BytesIO(b"x" * entry.size_bytes)
+            response.status = 200
+            response.headers = headers
+            opened = opener.return_value.open
+            opened.reset_mock()
+            opened.return_value = response
+            self.assertEqual([entry.manifest["id"]], validator.check_downloads([entry], 3))
+            opened.assert_called_once()
+            self.assertTrue(response.closed)
+
+    def test_incompatible_archive_methods_are_rejected(self):
+        info = zipfile.ZipInfo("extension.apk")
+        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            info.compress_type = method
+            validator._check_zip_method(info)
+        for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            info.compress_type = method
+            with self.assertRaises(validator.IndexValidationError):
+                validator._check_zip_method(info)
+        info.compress_type = zipfile.ZIP_STORED
+        info.flag_bits = 1
+        with self.assertRaises(validator.IndexValidationError):
+            validator._check_zip_method(info)
 
     def test_binary_manifest_fields_must_belong_to_the_extension_service(self):
         manifest = self.index_entry()["manifest"]
