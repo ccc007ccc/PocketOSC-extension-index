@@ -2,12 +2,9 @@ import hashlib
 import http.client
 import json
 import io
-import struct
 import sys
 import tempfile
 import unittest
-import warnings
-import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,7 +12,6 @@ SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import validate_index as validator
-from apk_checks import validate_android_manifest, validate_arm64
 
 
 class IndexValidatorTest(unittest.TestCase):
@@ -51,7 +47,7 @@ class IndexValidatorTest(unittest.TestCase):
 
     def test_rejects_ambiguous_versions_and_incomplete_distribution_records(self):
         entry = self.index_entry()
-        for field in ("serviceClass", "packageName", "license", "author", "sourceUrl", "minAppVersion"):
+        for field in ("engine", "languages", "license", "author", "sourceUrl", "minAppVersion"):
             manifest = entry["manifest"].copy()
             del manifest[field]
             with self.subTest(field=field), self.assertRaises(validator.IndexValidationError):
@@ -61,7 +57,7 @@ class IndexValidatorTest(unittest.TestCase):
                         dict(verifiedDevices=["quest", "quest"]), dict(signerSha256="unknown")):
             with self.subTest(invalid=invalid), self.assertRaises(validator.IndexValidationError):
                 validator.validate_entry(dict(entry, **invalid), "experimental", "entry")
-        for invalid in (dict(id="builtin.fallback"), dict(version="1.0.0-01"), dict(apiVersion=True),
+        for invalid in (dict(id="builtin.fallback"), dict(version="1.0.0-01"), dict(engine="custom"), dict(packageName="other"), dict(apiVersion=True),
                         dict(version="1.2.3-alpha.01"), dict(sourceUrl="https://"), dict(languages=["en", "en"])):
             with self.subTest(invalid=invalid), self.assertRaises(validator.IndexValidationError):
                 validator.validate_manifest(dict(entry["manifest"], **invalid), "manifest")
@@ -97,7 +93,7 @@ class IndexValidatorTest(unittest.TestCase):
         next_entry = validator.validate_entry(raw, "experimental", "entry")
         opened.side_effect = [partial, http.client.IncompleteRead(b"partial"), http.client.BadStatusLine("invalid"),
                               complete]
-        with patch.object(validator, "validate_package_archive") as validate:
+        with patch.object(validator, "validate_package") as validate:
             self.assertEqual([entry.manifest["id"]], validator.check_downloads([entry, next_entry], 3))
             validate.assert_called_once()
             self.assertEqual(next_entry, validate.call_args.args[1])
@@ -121,55 +117,6 @@ class IndexValidatorTest(unittest.TestCase):
             opened.assert_called_once()
             self.assertTrue(response.closed)
 
-    def test_incompatible_archive_methods_are_rejected(self):
-        info = zipfile.ZipInfo("extension.apk")
-        for method in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
-            info.compress_type = method
-            validator._check_zip_method(info)
-        for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
-            info.compress_type = method
-            with self.assertRaises(validator.IndexValidationError):
-                validator._check_zip_method(info)
-        info.compress_type = zipfile.ZIP_STORED
-        info.flag_bits = 1
-        with self.assertRaises(validator.IndexValidationError):
-            validator._check_zip_method(info)
-
-    def test_binary_manifest_fields_must_belong_to_the_extension_service(self):
-        manifest = self.index_entry()["manifest"]
-        dump = """
-        E: manifest (line=1)
-          A: package="org.example.speech" (Raw: "org.example.speech")
-          A: android:versionCode(0x0101021b)=12
-          A: android:versionName(0x0101021c)="1.2.3"
-          E: application (line=2)
-            E: service (line=3)
-              A: android:name=".ExtensionService"
-              A: android:exported=true
-              E: intent-filter
-                E: action
-                  A: android:name="io.pocketosc.extension.BIND"
-        """
-        validate_android_manifest(dump, manifest)
-        for invalid in (dump.replace("exported=true", "exported=false"), dump.replace("1.2.3", "1.2.4"),
-                        dump.replace("BIND", "OTHER"), dump.replace("E: service", "E: receiver"),
-                        dump.replace("E: service", "A: android:debuggable=true\n            E: service")):
-            with self.assertRaises(validator.IndexValidationError):
-                validate_android_manifest(invalid, manifest)
-
-    def test_arm64_load_alignment(self):
-        elf = bytearray(120)
-        elf[:6] = b"\x7fELF\x02\x01"
-        struct.pack_into("<HH", elf, 16, 3, 183)
-        struct.pack_into("<Q", elf, 32, 64)
-        struct.pack_into("<HH", elf, 54, 56, 1)
-        struct.pack_into("<I", elf, 64, 1)
-        struct.pack_into("<Q", elf, 112, 16384)
-        validate_arm64(io.BytesIO(elf), 120)
-        struct.pack_into("<Q", elf, 112, 4096)
-        with self.assertRaises(validator.IndexValidationError):
-            validate_arm64(io.BytesIO(elf), 120)
-
     def test_rejects_non_https_url_and_unsupported_api(self):
         entry = self.index_entry()
         with self.assertRaisesRegex(validator.IndexValidationError, "must use HTTPS"):
@@ -179,29 +126,52 @@ class IndexValidatorTest(unittest.TestCase):
         with self.assertRaisesRegex(validator.IndexValidationError, "apiVersion is unsupported"):
             validator.validate_manifest(manifest, "manifest")
 
-    def test_package_archive_matches_manifest_and_checksums(self):
-        with tempfile.TemporaryDirectory() as directory:
-            archive_path = Path(directory) / "sample.pocketoscx"
-            self.write_package(archive_path)
-            entry = validator.validate_entry(self.index_entry(), "experimental", "entry")
-            validator.validate_package_archive(archive_path, entry, verify_apk=False)
+    def check_package(self, data, manifest=None):
+        raw = self.index_entry()
+        if manifest is not None:
+            raw["manifest"] = manifest
+        raw.update(sizeBytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        entry = validator.validate_entry(raw, "experimental", "entry")
+        validator.validate_package(data, entry)
 
-    def test_package_archive_rejects_manifest_mismatch_and_bad_checksum(self):
-        with tempfile.TemporaryDirectory() as directory:
-            archive_path = Path(directory) / "sample.pocketoscx"
-            self.write_package(archive_path, name="Different")
-            entry = validator.validate_entry(self.index_entry(), "experimental", "entry")
-            with self.assertRaisesRegex(validator.IndexValidationError, "does not match"):
-                validator.validate_package_archive(archive_path, entry, verify_apk=False)
+    def test_data_package_needs_exact_manifest_model_and_fields(self):
+        manifest = self.index_entry()["manifest"]
+        package = {"format": 1, "manifest": manifest, "config": {"models": ["vosk-model-small-en-us-0.15"]}}
+        data = json.dumps(package).encode()
+        self.check_package(data)
+        for invalid in [dict(format=True), dict(manifest=dict(manifest, name="other")),
+                        dict(config={"models": ["unknown"]}), dict(code="run"),
+                        dict(config=dict(package["config"], url="https://example.org/model"))]:
+            with self.subTest(invalid=invalid), self.assertRaises(validator.IndexValidationError):
+                self.check_package(json.dumps(dict(package, **invalid)).encode())
+        for bad in [b"PK\\x03\\x04extension.apk", b"{}", b"\\xff", data + b"{}", b'{"format":1,' + data[1:],
+                    data.replace(b'"format": 1', b'"format": 1.0'), b" " * 524289, b"[" * 10000]:
+            with self.assertRaises(validator.IndexValidationError):
+                self.check_package(bad)
 
-            self.write_package(archive_path, corrupt_checksum=True)
-            with self.assertRaisesRegex(validator.IndexValidationError, "checksum mismatch"):
-                validator.validate_package_archive(archive_path, entry, verify_apk=False)
+    def test_all_engine_specific_configs(self):
+        base = self.index_entry()["manifest"]
+        for engine, speech, languages, valid, invalid in [
+            ("dictionary", False, ["zh"], {"translations": {"zh": {"hello": "你好"}}}, {"translations": {"zh": {}}}),
+            ("baidu-asr", True, ["zh-CN"], {"devPid": 1537}, {"devPid": 1}),
+            ("deepl", False, ["en"], {"targets": {"en": "EN-US"}}, {"targets": {"en": "XX"}}),
+        ]:
+            manifest = dict(base, engine=engine, languages=languages, capabilities=["speech_recognition" if speech else "translation"],
+                            runtime=["offline" if engine == "dictionary" else "cloud"])
+            def package(config):
+                return json.dumps({"format": 1, "manifest": manifest, "config": config}).encode()
+            self.check_package(package(valid), manifest)
+            with self.assertRaises(validator.IndexValidationError):
+                self.check_package(package(invalid), manifest)
+            with self.assertRaises(validator.IndexValidationError):
+                self.check_package(package(dict(valid, secret="abc")), manifest)
 
-    def test_rejects_unsafe_zip_names(self):
-        for name in ("../manifest.json", "/manifest.json", "dir/../manifest.json", "dir\\manifest.json"):
-            self.assertFalse(validator._safe_zip_name(name), name)
-        self.assertTrue(validator._safe_zip_name("licenses/MIT.txt"))
+    def test_graph_and_model_are_pinned(self):
+        manifest = dict(self.index_entry()["manifest"], engine="wetype-ctc", languages=["zh-CN"])
+        for graph in ("bad", "eJzLSM3JyQcABiwCFQ==", True, "A" * 300000):
+            package = {"format": 1, "manifest": manifest, "config": {"models": ["wetype-20260710"], "graph": graph}}
+            with self.assertRaises(validator.IndexValidationError):
+                self.check_package(json.dumps(package).encode(), manifest)
 
     @staticmethod
     def index_entry():
@@ -210,49 +180,23 @@ class IndexValidatorTest(unittest.TestCase):
             "downloadUrl": "https://example.org/sample.pocketoscx",
             "sha256": "a" * 64,
             "sizeBytes": 123,
-            "signerSha256": "b" * 64,
             "verifiedAt": "2026-12-01",
             "verifiedDevices": ["android"],
             "manifest": {
                 "id": "org.example.speech",
                 "name": "Speech extension",
                 "version": "1.2.3",
-                "packageName": "org.example.speech",
-                "serviceClass": "org.example.speech.ExtensionService",
+                "engine": "vosk",
                 "apiVersion": 1,
                 "capabilities": ["speech_recognition"],
-                "runtime": ["offline"],
+                "runtime": ["offline", "lan"],
                 "languages": ["en-US"],
                 "license": "MIT",
                 "author": "Example",
-                "minAppVersion": "0.6.7",
+                "minAppVersion": "0.6.8",
                 "sourceUrl": "https://example.org/source",
             },
         }
-
-    def write_package(self, path, name="Speech extension", corrupt_checksum=False):
-        manifest = dict(self.index_entry()["manifest"], name=name)
-        manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode()
-        apk_bytes = self.make_apk()
-        checksums = {
-            "manifest.json": hashlib.sha256(manifest_bytes).hexdigest(),
-            "extension.apk": hashlib.sha256(apk_bytes).hexdigest(),
-        }
-        if corrupt_checksum:
-            checksums["extension.apk"] = "0" * 64
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr("manifest.json", manifest_bytes)
-                archive.writestr("extension.apk", apk_bytes)
-                archive.writestr("checksums.json", json.dumps(checksums).encode())
-
-    @staticmethod
-    def make_apk():
-        output = io.BytesIO()
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as apk:
-            apk.writestr("AndroidManifest.xml", b"binary manifest placeholder")
-        return output.getvalue()
 
 
 if __name__ == "__main__":

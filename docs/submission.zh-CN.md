@@ -1,22 +1,26 @@
-# 扩展索引提交说明
+# 提交扩展
 
-## 新增或更新
+1. 在自己的源码仓库维护 UTF-8 JSON 文件，扩展名为 `.pocketoscx`，大小为 1 至 524288 字节。包顶层只允许 `format`、`manifest`、`config`，格式号为整数 1。禁止重复键和控制字符。参考[实际数据包](https://github.com/ccc007ccc/PocketOSC-extensions)和[词典示例](https://github.com/ccc007ccc/PocketOSC/tree/main/examples/extension-demo)。
+2. 按[清单](../schema/extension-manifest.schema.json)填写引擎、能力、语言、版本、作者、来源、最低应用版本和许可。每个扩展只能使用下表中的一个引擎，新引擎需先在主程序完成集成。不得附带执行代码、动态库、账号、任意服务地址或模型权重。
+3. 在相应设备实际验证导入、配置、使用、删除和失败行为。注明验证过的语言和限制。只有在真实平台通过的范围才可写入 `verifiedDevices`。手机上模拟窗口不能计为 Quest 或 PICO。真实云服务未验证时不得标为稳定。
+4. 对发布文件的原始字节计算长度与 SHA-256，提交到固定版本 HTTPS 地址。推荐使用完整提交哈希的 GitHub raw 链接。按[索引记录](../schema/extension-index-entry.schema.json)复制包内清单，填写 `downloadUrl`、`sizeBytes`、`sha256`、`verifiedAt`（YYYY-MM-DD）、`verifiedDevices` 和 `channel`。同一个 ID 只能出现在一个频道。
+5. 按[维护说明](../README.zh-CN.md#维护)检查并提交拉取请求。修改已发布内容必须递增版本。不得改变 ID、引擎或删去已有模型。归档不会从用户的设备上删除扩展。
 
-1. 核对扩展作者、许可证、源码、发布页和实际的数据流向。先在扩展自己的仓库发布签名的正式构建。索引仓库不保存安装包、模型文件或密钥。
-2. 将 `.pocketoscx` 内的 `manifest.json` 复制到条目的 `manifest`。必须填写 Android 包名、完整服务类名、作者、许可证、源码 HTTPS 地址和最低 PocketOSC 版本。扩展 ID 和包名都需全目录唯一。更新必须保持 ID、包名及签名证书，增加 SemVer 和 Android versionCode。稳定频道只接收正式版本。
-3. 填写 `downloadUrl`、`sizeBytes` 和 `sha256`。使用无需登录、没有查询参数、片段或凭据的公开 HTTPS 下载地址。长度和摘要针对整个外层包。用 `apksigner verify --print-certs extension.apk` 取得签名证书的 SHA-256，去掉冒号后填写 `signerSha256`。当前只支持单一签名者。扩展包和 APK 内的 ZIP 条目只支持未加密的存储或 Deflate 压缩。下载服务器应直接返回原始包体，保持相同的长度和摘要。
-4. 按实际结果填写 `verifiedAt` 和 `verifiedDevices`。日期格式为 YYYY-MM-DD，至少有一项设备记录。可用值为 `android`、`quest`、`pico`。没有测试过的平台不填。在 PR 说明中附机型、系统和宿主版本、测试步骤、授权、离线模型来源和所需空间。设备标签只表明在相应平台实际复验过。
-5. 选择 `stable`、`experimental` 或 `archived`。改变频道时在同一提交中移除旧记录并添加新记录。
-6. 在仓库根目录执行以下命令。完整校验需要 Python 3.11 以上、jsonschema 及 Android SDK Build-Tools 35 以上，设置 `ANDROID_HOME`。
+| 引擎 | 能力与运行方式 | 配置 |
+| --- | --- | --- |
+| `dictionary` | 翻译，offline | `translations` 按目标语言映射原文和译文 |
+| `wetype-ctc` | 识别，offline 和 lan | `models` 仅含 `wetype-20260710`，`graph` 为已核准计算图的 zlib 压缩与 Base64 编码 |
+| `vosk` | 识别，offline 和 lan | `models` 与语言数组顺序一致，支持 `zh-CN` 和 `en-US` 的小模型 |
+| `baidu-asr` | 识别，cloud | 普通话 `zh-CN`，`devPid` 为 1537 |
+| `deepl` | 翻译，cloud | `targets` 映射 `zh`、`en`、`ja`、`ko` 到支持的目标语种 |
+
+`capabilities` 中识别写作 `speech_recognition`，翻译写作 `translation`。版本使用语义版本号，稳定频道不接受预发布版本。目录中的摘要用于发现传输或内容变化，选择目录时仍应核实维护者和授权来源。
+
+## 生成记录
+
+`scripts/entry.py` 会读取本地包、验证内容并生成一条记录。请把示例参数换成实际地址、频道、验证日期和通过的平台。可重复使用 `--device`。工具不会自动提交或发布。
 
 ```sh
-python3 -m pip install jsonschema==4.25.1
-python3 -m unittest discover -s tests -v
-python3 scripts/validate_index.py --schemas --verify-downloads
+python3 scripts/entry.py path/to/name.pocketoscx --url https://example.org/v1/name.pocketoscx \
+    --channel stable --verified 2026-12-30 --device android
 ```
-
-提交前确认没有 APK、模型、凭据或个人数据，检查目录里实际生效的下载与来源，完成宿主导入、启动和路由复验。PR 自动检查不会安装或执行下载到的扩展。
-
-## 故障和归档
-
-每周检查在超时、响应中断或服务器提前关闭连接时最多尝试三次。声明的长度、格式、签名或内容不符会直接报错。工作流附件 `extension-health/health-report.json` 的 `reviewRequired` 列出需要人工复核的 ID。单次失败不自动下架或删除条目。确认停止维护后再移入归档，保留历史版本和摘要。归档记录继续检查格式，不要求过期链接仍可下载。

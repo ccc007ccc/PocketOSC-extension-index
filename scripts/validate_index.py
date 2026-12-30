@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Validate the extension index. Binary checks also require Android SDK Build-Tools."""
+"""Validate the PocketOSC catalog and its data-only extension packages."""
 
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
 import http.client
 import ipaddress
@@ -11,30 +13,36 @@ import json
 import re
 import socket
 import time
-import stat
 import sys
-import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 import zlib
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
 
-from apk_checks import IndexValidationError, require as _require, validate_arm64, verify_signed_apk
+
+class IndexValidationError(ValueError):
+    """A bad record needs manual review, not a delivery retry."""
+
+
+def _require(condition: Any, message: str) -> None:
+    if not condition:
+        raise IndexValidationError(message)
+
 
 CHANNELS = ("stable", "experimental", "archived")
 MAX_API_VERSION = 1
-MAX_PACKAGE_BYTES = 128 * 1024 * 1024
-MAX_PACKAGE_ENTRY_BYTES = 120 * 1024 * 1024
-MAX_APK_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024
-MAX_APK_ENTRY_BYTES = 600 * 1024 * 1024
+MAX_PACKAGE_BYTES = 512 * 1024
+GRAPH_DIGEST = "5dc5bbfcc0abc484dd0d435b0b758490723422ce39b9238de0e145e7bdf87e04"
+MODELS = {
+    "vosk": {"zh-CN": "vosk-model-small-cn-0.22", "en-US": "vosk-model-small-en-us-0.15"},
+    "wetype-ctc": {"zh-CN": "wetype-20260710"},
+}
+TARGETS = {"zh": ("ZH-HANS", "ZH-HANT"), "en": ("EN-US", "EN-GB"), "ja": ("JA",), "ko": ("KO",)}
 ID_RE = re.compile(r"[a-z0-9]+(?:[._-][a-z0-9]+)*\Z")
-PACKAGE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+\Z")
-SERVICE_RE = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)+\Z")
 SEMVER_RE = re.compile(
     r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
     r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
@@ -42,7 +50,7 @@ SEMVER_RE = re.compile(
 )
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}\Z")
 MANIFEST_KEYS = {
-    "id", "name", "description", "version", "packageName", "serviceClass",
+    "id", "name", "description", "version", "engine",
     "apiVersion", "capabilities", "runtime", "languages", "minAppVersion", "license", "sourceUrl", "author",
 }
 
@@ -55,7 +63,6 @@ class Entry:
     sha256: str
     size_bytes: int
     verified_at: str
-    signer_sha256: str
     verified_devices: tuple[str, ...]
 
 
@@ -68,13 +75,41 @@ def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, An
     return value
 
 
+def parse_data(data: bytes, where: str) -> Any:
+    def unsupported(_: Any) -> None:
+        raise IndexValidationError(f"{where} contains an invalid number")
+
+    remaining = 80_000
+
+    def check(value: Any, depth: int) -> None:
+        nonlocal remaining
+        remaining -= 1
+        _require(remaining >= 0 and depth <= 24 and value is not None, f"{where} contains unsupported data")
+        if isinstance(value, dict):
+            for key, child in value.items():
+                _require(len(key.encode()) <= 256 * 1024, f"{where} has an oversized key")
+                check(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                check(child, depth + 1)
+        elif isinstance(value, str):
+            _require(len(value.encode()) <= 256 * 1024, f"{where} has an oversized value")
+
+    try:
+        parsed = json.loads(data.decode("utf-8"), object_pairs_hook=_object_without_duplicate_keys,
+                            parse_constant=unsupported, parse_float=unsupported)
+        check(parsed, 0)
+        return parsed
+    except IndexValidationError:
+        raise
+    except (ValueError, RecursionError, UnicodeError) as error:
+        raise IndexValidationError(f"{where} is not valid UTF-8 JSON") from error
+
+
 def read_json(path: Path) -> Any:
     limit = 32 * 1024 if path.name == "index.json" else 512 * 1024
     _require(path.stat().st_size <= limit, f"{path.name} exceeds host size limit")
-    try:
-        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_object_without_duplicate_keys)
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        raise IndexValidationError(f"cannot read {path}: {error}") from error
+    return parse_data(path.read_bytes(), path.name)
 
 
 def _https_url(value: Any, label: str, *, redirect: bool = False) -> str:
@@ -110,7 +145,7 @@ def _plain(text: Any, limit: int) -> bool:
 
 def validate_manifest(value: Any, where: str) -> dict[str, Any]:
     _require(isinstance(value, dict), f"{where} must be an object")
-    required = {"id", "name", "version", "apiVersion", "packageName", "serviceClass", "capabilities", "runtime"}
+    required = MANIFEST_KEYS - {"description"}
     _require(required <= value.keys(), f"{where} is missing fields: {', '.join(sorted(required - value.keys()))}")
     _require(value.keys() <= MANIFEST_KEYS, f"{where} has unknown fields: {', '.join(sorted(value.keys() - MANIFEST_KEYS))}")
     extension_id = value["id"]
@@ -126,9 +161,11 @@ def validate_manifest(value: Any, where: str) -> dict[str, Any]:
         _require(_semver(value["minAppVersion"]), f"{where}.minAppVersion must be SemVer")
     if "sourceUrl" in value:
         _https_url(value["sourceUrl"], f"{where}.sourceUrl")
-    for key, pattern in (("packageName", PACKAGE_RE), ("serviceClass", SERVICE_RE)):
-        _require(isinstance(value[key], str) and len(value[key]) <= 255 and pattern.fullmatch(value[key]) is not None,
-                 f"{where}.{key} is invalid")
+    for key in ("license", "author"):
+        _require(value[key].strip(), f"{where}.{key} must not be blank")
+    engine = value["engine"]
+    _require(isinstance(engine, str) and engine in (*MODELS, "deepl", "baidu-asr", "dictionary"),
+             f"{where}.engine is unsupported")
     capabilities = value["capabilities"]
     allowed_capabilities = {"speech_recognition", "translation"}
     _require(isinstance(capabilities, list) and bool(capabilities), f"{where}.capabilities must be a non-empty array")
@@ -142,9 +179,16 @@ def validate_manifest(value: Any, where: str) -> dict[str, Any]:
              f"{where}.runtime contains an unsupported value")
     _require(len(set(runtimes)) == len(runtimes), f"{where}.runtime contains duplicates")
     languages = value.get("languages", [])
-    _require(isinstance(languages, list) and len(languages) <= 256 and
+    _require(isinstance(languages, list) and 1 <= len(languages) <= 256 and
              all(_plain(item, 64) and item.strip() for item in languages) and len(set(languages)) == len(languages),
              f"{where}.languages must contain non-blank strings")
+    speech = engine in MODELS or engine == "baidu-asr"
+    expected = {"offline", "lan"} if engine in MODELS else {"offline"} if engine == "dictionary" else {"cloud"}
+    _require(set(runtimes) == expected and capabilities == ["speech_recognition" if speech else "translation"],
+             f"{where} does not match engine capabilities")
+    allowed = MODELS.get(engine, TARGETS if engine == "deepl" else {"zh-CN": "zh-CN"})
+    _require(engine == "dictionary" or all(lang in allowed for lang in languages),
+             f"{where} contains an unsupported language")
     return value
 
 
@@ -156,7 +200,7 @@ def _normalized_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
 def validate_entry(value: Any, expected_channel: str, where: str) -> Entry:
     _require(isinstance(value, dict), f"{where} must be an object")
     required = {"channel", "downloadUrl", "sha256", "sizeBytes", "manifest", "verifiedAt",
-                "verifiedDevices", "signerSha256"}
+                "verifiedDevices"}
     _require(set(value) == required, f"{where} has missing or unexpected fields")
     channel = value["channel"]
     _require(channel in CHANNELS and channel == expected_channel, f"{where}.channel does not match its channel file")
@@ -166,8 +210,6 @@ def validate_entry(value: Any, expected_channel: str, where: str) -> Entry:
     size = value["sizeBytes"]
     _require(type(size) is int and 1 <= size <= MAX_PACKAGE_BYTES, f"{where}.sizeBytes is out of range")
     manifest = validate_manifest(value["manifest"], f"{where}.manifest")
-    for key in ("sourceUrl", "author", "license", "minAppVersion"):
-        _require(bool(manifest.get(key, "").strip()), f"{where}.manifest.{key} is required for distribution")
     _require(channel != "stable" or "-" not in manifest["version"].split("+")[0],
              f"{where} is a pre-release in the stable channel")
     verified_at = value["verifiedAt"]
@@ -177,12 +219,10 @@ def validate_entry(value: Any, expected_channel: str, where: str) -> Entry:
         date.fromisoformat(verified_at)
     except ValueError as error:
         raise IndexValidationError(f"{where}.verifiedAt is not a date") from error
-    signer = value["signerSha256"]
-    _require(isinstance(signer, str) and SHA256_RE.fullmatch(signer), f"{where}.signerSha256 is invalid")
     devices = value["verifiedDevices"]
     _require(isinstance(devices, list) and bool(devices) and all(d in ("android", "quest", "pico") for d in devices)
              and len(devices) == len(set(devices)), f"{where}.verifiedDevices is invalid")
-    return Entry(channel, manifest, url, digest.lower(), size, verified_at, signer.lower(), tuple(devices))
+    return Entry(channel, manifest, url, digest.lower(), size, verified_at, tuple(devices))
 
 
 def load_index(root: Path) -> list[Entry]:
@@ -196,7 +236,6 @@ def load_index(root: Path) -> list[Entry]:
              "index.json must reference all three channels")
 
     extension_ids: set[str] = set()
-    packages: set[str] = set()
     entries: list[Entry] = []
     for channel in CHANNELS:
         expected_path = f"channels/{channel}.json"
@@ -213,9 +252,6 @@ def load_index(root: Path) -> list[Entry]:
             extension_id = entry.manifest["id"]
             _require(extension_id not in extension_ids, f"duplicate extension id across channels: {extension_id}")
             extension_ids.add(extension_id)
-            package = entry.manifest["packageName"]
-            _require(package not in packages, f"duplicate Android package: {package}")
-            packages.add(package)
             entries.append(entry)
     return entries
 
@@ -244,128 +280,50 @@ def validate_schemas(root: Path) -> None:
             raise IndexValidationError(f"{path.name}{error.json_path}: {error.validator} failed")
 
 
-def _safe_zip_name(name: str) -> bool:
-    return (0 < len(name) <= 256 and all(32 <= ord(c) and not 127 <= ord(c) < 160 and c not in "\\:" for c in name)
-            and all(part.strip() and part not in (".", "..") for part in name.removesuffix("/").split("/")))
-
-
-def _check_zip_method(info: zipfile.ZipInfo) -> None:
-    _require(info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) and (info.flag_bits & 1) == 0,
-             "Android requires unencrypted stored or deflated ZIP entries")
-
-
-def _validate_apk_container(apk_file: Any) -> None:
-    with zipfile.ZipFile(apk_file) as apk:
-        infos = apk.infolist()
-        _require(1 <= len(infos) <= 32768, "invalid number of APK entries")
-        seen: set[str] = set()
-        has_manifest = False
-        has_native = False
-        has_arm64_native = False
-        uncompressed_size = 0
-        for info in infos:
-            _check_zip_method(info)
-            _require(_safe_zip_name(info.filename), f"unsafe APK path: {info.filename}")
-            _require(info.filename not in seen, f"duplicate APK path: {info.filename}")
-            seen.add(info.filename)
-            mode = (info.external_attr >> 16) & 0o170000
-            _require(mode != stat.S_IFLNK, f"APK contains a symbolic link: {info.filename}")
-            _require(info.file_size <= MAX_APK_ENTRY_BYTES, f"APK entry is too large: {info.filename}")
-            uncompressed_size += info.file_size
-            if info.filename == "AndroidManifest.xml":
-                has_manifest = info.file_size > 0
-            if info.filename.startswith("lib/") and info.filename.endswith(".so"):
-                _require(info.filename.count("/") == 2, "malformed native library path")
-                has_native = True
-                if info.filename.startswith("lib/arm64-v8a/"):
-                    with apk.open(info) as lib:
-                        validate_arm64(lib, info.file_size)
-                    has_arm64_native = True
-        _require(has_manifest, "extension.apk has no AndroidManifest.xml")
-        _require(uncompressed_size <= MAX_APK_UNCOMPRESSED_BYTES, "extension.apk contents exceed the size limit")
-        _require(not has_native or has_arm64_native, "extension.apk has native libraries but no arm64-v8a library")
-
-
-def validate_package_archive(path: Path, expected: Entry, *, verify_apk: bool = True) -> None:
+def check_graph(encoded: Any) -> None:
+    _require(isinstance(encoded, str), "missing graph")
     try:
-        with zipfile.ZipFile(path) as archive:
-            infos = archive.infolist()
-            _require(3 <= len(infos) <= 128, "extension package has too many ZIP entries")
-            by_name: dict[str, zipfile.ZipInfo] = {}
-            total_size = 0
-            for info in infos:
-                _check_zip_method(info)
-                _require(_safe_zip_name(info.filename), f"unsafe package path: {info.filename}")
-                _require(info.filename not in by_name, f"duplicate package path: {info.filename}")
-                mode = (info.external_attr >> 16) & 0o170000
-                _require(mode != stat.S_IFLNK, f"package contains a symbolic link: {info.filename}")
-                by_name[info.filename] = info
-                if info.is_dir():
-                    _require(info.filename.startswith("licenses/") and info.file_size == 0, "unexpected directory")
-                    continue
-                if info.filename in ("checksums.json", "manifest.json"):
-                    limit = 64 * 1024
-                elif info.filename == "extension.apk":
-                    limit = MAX_PACKAGE_ENTRY_BYTES
-                else:
-                    _require(info.filename == "icon.webp" or info.filename.startswith("licenses/"),
-                             f"unexpected package file: {info.filename}")
-                    limit = 1024 * 1024
-                _require(0 < info.file_size <= limit, f"package entry outside size limit: {info.filename}")
-                total_size += info.file_size
-                _require(total_size <= MAX_PACKAGE_BYTES, "extension package contents exceed the size limit")
-            required = {"manifest.json", "extension.apk", "checksums.json"}
-            _require(required <= by_name.keys(), "extension package is missing required files")
-            _require(not by_name["manifest.json"].is_dir() and not by_name["extension.apk"].is_dir() and
-                     not by_name["checksums.json"].is_dir(), "required package files must be regular files")
+        compressed = base64.b64decode(encoded, validate=True)
+        inflater = zlib.decompressobj()
+        graph = inflater.decompress(compressed, 512_001)
+    except (ValueError, binascii.Error, zlib.error) as error:
+        raise IndexValidationError("invalid graph") from error
+    _require(len(graph) <= 512_000 and inflater.eof and not inflater.unused_data and
+             hashlib.sha256(graph).hexdigest() == GRAPH_DIGEST, "unsupported graph")
 
-            digests: dict[str, str] = {}
-            manifest_bytes = b""
-            checksums_bytes = b""
-            apk_temp = tempfile.NamedTemporaryFile(suffix=".apk")
-            try:
-                for name, info in by_name.items():
-                    if info.is_dir():
-                        continue
-                    digest = hashlib.sha256()
-                    count = 0
-                    saved = bytearray() if name in {"manifest.json", "checksums.json"} else None
-                    with archive.open(info) as source:
-                        while chunk := source.read(64 * 1024):
-                            count += len(chunk)
-                            _require(count <= MAX_PACKAGE_ENTRY_BYTES, f"package entry is too large: {name}")
-                            digest.update(chunk)
-                            if saved is not None:
-                                saved.extend(chunk)
-                            if name == "extension.apk":
-                                apk_temp.write(chunk)
-                    _require(count == info.file_size, f"incomplete package entry: {name}")
-                    digests[name] = digest.hexdigest()
-                    if name == "manifest.json":
-                        manifest_bytes = bytes(saved or b"")
-                    elif name == "checksums.json":
-                        checksums_bytes = bytes(saved or b"")
-                manifest_doc = json.loads(manifest_bytes.decode("utf-8"), object_pairs_hook=_object_without_duplicate_keys)
-                packaged_manifest = validate_manifest(manifest_doc, "package manifest")
-                _require(_normalized_manifest(packaged_manifest) == _normalized_manifest(expected.manifest),
-                         "package manifest does not match the index entry")
-                checksums = json.loads(checksums_bytes.decode("utf-8"), object_pairs_hook=_object_without_duplicate_keys)
-                _require(isinstance(checksums, dict), "checksums.json must be an object")
-                expected_names = set(digests) - {"checksums.json"}
-                _require(set(checksums) == expected_names, "checksums.json does not cover exactly the package files")
-                for name in expected_names:
-                    checksum = checksums[name]
-                    _require(isinstance(checksum, str) and SHA256_RE.fullmatch(checksum) is not None and
-                             checksum.lower() == digests[name], f"package checksum mismatch: {name}")
-                _require(by_name["extension.apk"].file_size > 0, "extension.apk is empty")
-                apk_temp.seek(0)
-                _validate_apk_container(apk_temp)
-                if verify_apk:
-                    verify_signed_apk(Path(apk_temp.name), packaged_manifest, expected.signer_sha256)
-            finally:
-                apk_temp.close()
-    except (OSError, EOFError, zipfile.BadZipFile, zlib.error, RuntimeError, UnicodeError, json.JSONDecodeError) as error:
-        raise IndexValidationError(f"invalid extension package {path.name}: {error}") from error
+
+def validate_package(data: bytes, expected: Entry) -> None:
+    _require(len(data) == expected.size_bytes <= MAX_PACKAGE_BYTES, "incorrect package length")
+    _require(hashlib.sha256(data).hexdigest() == expected.sha256, "package SHA-256 mismatch")
+    package = parse_data(data, "package")
+    _require(isinstance(package, dict) and set(package) == {"format", "manifest", "config"} and
+             type(package["format"]) is int and package["format"] == 1, "invalid package fields or format")
+    manifest = validate_manifest(package["manifest"], "package.manifest")
+    _require(_normalized_manifest(manifest) == _normalized_manifest(expected.manifest), "manifest mismatch")
+    config = package["config"]
+    _require(isinstance(config, dict), "missing config")
+    engine = manifest["engine"]
+    languages = manifest["languages"]
+    if engine in MODELS:
+        fields = {"models"} if engine == "vosk" else {"models", "graph"}
+        _require(set(config) == fields and config["models"] == [MODELS[engine][tag] for tag in languages],
+                 "model selection mismatch")
+        if engine == "wetype-ctc":
+            check_graph(config["graph"])
+    elif engine == "baidu-asr":
+        _require(config == {"devPid": 1537}, "unsupported speech configuration")
+    elif engine == "deepl":
+        targets = config.get("targets")
+        _require(set(config) == {"targets"} and isinstance(targets, dict) and set(targets) == set(languages) and
+                 all(value in TARGETS[tag] for tag, value in targets.items()), "unsupported translation targets")
+    else:
+        terms = config.get("translations")
+        _require(set(config) == {"translations"} and isinstance(terms, dict) and set(terms) == set(languages),
+                 "dictionary languages do not match")
+        for table in terms.values():
+            _require(isinstance(table, dict) and 1 <= len(table) <= 4096 and
+                     all(_plain(key, 1024) and key.strip() and _plain(value, 4096) and value.strip()
+                         for key, value in table.items()), "invalid dictionary entries")
 
 
 def _public_download(url: str, *, redirect: bool = False) -> None:
@@ -389,30 +347,17 @@ def verify_download(entry: Entry) -> None:
     request = urllib.request.Request(entry.download_url, headers={
         "User-Agent": "PocketOSC-extension-index-check", "Accept-Encoding": "identity",
     })
-    digest = hashlib.sha256()
-    size = 0
-    with tempfile.NamedTemporaryFile(prefix="pocketosc-extension-", suffix=".pocketoscx") as temporary:
-        with opener.open(request, timeout=30) as response:
-            _require(response.status == 200, "download did not return a complete response")
-            _require(response.headers.get("Content-Encoding", "identity").lower() == "identity",
-                     "unexpected download encoding")
-            content_length = response.headers.get("Content-Length")
-            if content_length is not None:
-                _require(content_length.lstrip("0") == str(entry.size_bytes),
-                         f"download Content-Length does not match index: {entry.manifest['id']}")
-            while chunk := response.read(64 * 1024):
-                size += len(chunk)
-                _require(size <= entry.size_bytes and size <= MAX_PACKAGE_BYTES,
-                         f"download is larger than declared: {entry.manifest['id']}")
-                digest.update(chunk)
-                temporary.write(chunk)
-            if content_length is not None and size < entry.size_bytes:
-                # read(n) may return EOF without raising IncompleteRead on a dropped connection.
-                raise ConnectionError("incomplete download")
-        _require(size == entry.size_bytes, f"download size does not match index: {entry.manifest['id']}")
-        _require(digest.hexdigest() == entry.sha256, f"download SHA-256 does not match index: {entry.manifest['id']}")
-        temporary.flush()
-        validate_package_archive(Path(temporary.name), entry)
+    with opener.open(request, timeout=30) as response:
+        _require(response.status == 200, "download did not return a complete response")
+        _require(response.headers.get("Content-Encoding", "identity").lower() == "identity",
+                 "unexpected download encoding")
+        length = response.headers.get("Content-Length")
+        if length is not None:
+            _require(length.lstrip("0") == str(entry.size_bytes), "download Content-Length mismatch")
+        data = response.read(entry.size_bytes + 1)
+        if length is not None and len(data) < entry.size_bytes:
+            raise ConnectionError("incomplete download")
+    validate_package(data, entry)
 
 
 def check_downloads(entries: list[Entry], attempts: int) -> list[str]:
@@ -443,7 +388,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="index repository root (default: parent of scripts/)")
     parser.add_argument("--schemas", action="store_true", help="check Draft 2020-12 schemas and local references")
     parser.add_argument("--verify-downloads", action="store_true",
-                        help="verify active downloads and signed APKs with the Android SDK")
+                        help="verify downloads, manifests, data and SHA-256")
     parser.add_argument("--attempts", type=int, choices=range(1, 6), default=3)
     parser.add_argument("--report", type=Path, help="write IDs requiring manual review")
     args = parser.parse_args(argv)
@@ -460,7 +405,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Index valid: {len(entries)} entries across {len(CHANNELS)} channels")
         if args.verify_downloads:
             count = sum(entry.channel != "archived" for entry in entries)
-            print(f"Verified {count} active downloads and signed APKs")
+            print(f"Verified {count} active extension packages")
         return 0
     except (IndexValidationError, OSError, urllib.error.URLError) as error:
         print(f"Index validation failed: {error}", file=sys.stderr)

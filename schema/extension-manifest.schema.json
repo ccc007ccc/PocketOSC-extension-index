@@ -9,8 +9,12 @@
     "apiVersion",
     "capabilities",
     "runtime",
-    "packageName",
-    "serviceClass"
+    "engine",
+    "languages",
+    "minAppVersion",
+    "license",
+    "author",
+    "sourceUrl"
   ],
   "properties": {
     "id": {
@@ -36,16 +40,6 @@
       "type": "string",
       "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(\\.(0|[1-9][0-9]*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?$",
       "maxLength": 100
-    },
-    "packageName": {
-      "type": "string",
-      "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?:\\.[A-Za-z_][A-Za-z0-9_]*)+$",
-      "maxLength": 255
-    },
-    "serviceClass": {
-      "type": "string",
-      "pattern": "^[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)+$",
-      "maxLength": 255
     },
     "apiVersion": {
       "type": "integer",
@@ -87,7 +81,8 @@
         }
       },
       "maxItems": 256,
-      "uniqueItems": true
+      "uniqueItems": true,
+      "minItems": 1
     },
     "minAppVersion": {
       "type": "string",
@@ -97,7 +92,8 @@
     "license": {
       "type": "string",
       "maxLength": 128,
-      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+      "minLength": 1
     },
     "sourceUrl": {
       "type": "string",
@@ -108,7 +104,17 @@
     "author": {
       "type": "string",
       "maxLength": 128,
-      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+      "minLength": 1
+    },
+    "engine": {
+      "enum": [
+        "dictionary",
+        "wetype-ctc",
+        "vosk",
+        "baidu-asr",
+        "deepl"
+      ]
     }
   },
   "additionalProperties": false
