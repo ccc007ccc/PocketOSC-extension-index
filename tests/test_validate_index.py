@@ -134,6 +134,13 @@ class IndexValidatorTest(unittest.TestCase):
         entry = validator.validate_entry(raw, "experimental", "entry")
         validator.validate_package(data, entry)
 
+    def test_submission_guide_contains_a_valid_importable_dictionary(self):
+        guide = (SCRIPT_DIR.parent / "docs" / "submission.zh-CN.md").read_text(encoding="utf-8")
+        data = guide.split("```json\n", 1)[1].split("```", 1)[0].encode("utf-8")
+        package = validator.parse_data(data, "dictionary example")
+        self.check_package(data, package["manifest"])
+        self.assertEqual("你好", package["config"]["translations"]["zh"]["hello"])
+
     def test_data_package_needs_exact_manifest_model_and_fields(self):
         manifest = self.index_entry()["manifest"]
         package = {"format": 1, "manifest": manifest, "config": {"models": ["vosk-model-small-en-us-0.15"]}}
